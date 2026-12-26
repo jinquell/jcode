@@ -21,7 +21,7 @@ pub(super) fn execute(agent: &mut Agent, args: &[String]) -> Result<(Value, Stri
         return Ok((json!({"working_dir": current, "changed": false}), message));
     }
 
-    let home = dirs::home_dir();
+    let home = jcode_env::home_dir();
     let resolved = crate::change_dir::resolve_change_dir(
         &input,
         current.as_deref().map(Path::new),

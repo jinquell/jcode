@@ -1652,7 +1652,7 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
         }
 
         let base = current.or_else(|| std::env::current_dir().ok());
-        let home = dirs::home_dir();
+        let home = jcode_env::home_dir();
         let dir =
             match crate::change_dir::resolve_change_dir(path, base.as_deref(), home.as_deref()) {
                 Ok(dir) => dir.display().to_string(),
