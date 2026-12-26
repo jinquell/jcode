@@ -1,4 +1,4 @@
-# 포크(WRL-SPR/jcode) 전용 Windows 빌드·릴리스.
+# 포크(jinquell/jcode) 전용 Windows 빌드·릴리스.
 # 원본 release.yml은 원본 저장소 비밀값(Azure 서명, Homebrew·AUR 키)이 필요하고
 # `v*` 태그에 반응하므로, 포크는 `wrl-v*` 태그로 이 워크플로만 실행한다.
 # - master push / 수동 실행: 이번 변경 테스트 + Windows 빌드 확인
@@ -27,7 +27,7 @@ env:
 
 jobs:
   windows:
-    if: github.repository == 'WRL-SPR/jcode'
+    if: github.repository == 'jinquell/jcode'
     name: Test and build (x86_64-pc-windows-msvc)
     runs-on: windows-latest
     timeout-minutes: 120
