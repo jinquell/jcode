@@ -209,7 +209,7 @@ pub(super) async fn dispatch_background_task_stalled(
     if task.wake
         && !emit_external_wake(
             &task.session_id,
-            "background_task_stalled",
+            if task.elapsed_review { "background_task_elapsed_review" } else { "background_task_stalled" },
             &notification,
             swarm_members,
         )
@@ -217,10 +217,12 @@ pub(super) async fn dispatch_background_task_stalled(
         && !run_live_turn_if_idle(
             &task.session_id,
             &notification,
-            Some(
+            Some(if task.elapsed_review {
+                "Review elapsed runtime and diagnose any avoidable delay. Leave healthy work running without restarting it.".to_string()
+            } else {
                 "A background task for this session has produced no output or progress for its stall window. Inspect it and decide whether to keep waiting, fix it, or cancel it."
-                    .to_string(),
-            ),
+                    .to_string()
+            }),
             sessions,
             LiveTurnSwarmContext::new(
                 swarm_members,
@@ -228,7 +230,8 @@ pub(super) async fn dispatch_background_task_stalled(
                 event_history,
                 event_counter,
                 swarm_event_tx,
-            ),
+            )
+            .for_stall(task),
         )
         .await
         && !queue_soft_interrupt_for_session(
@@ -365,6 +368,12 @@ pub(super) async fn dispatch_swarm_worker_report(
     )
     .await
     {
+        jcode_base::swarm_traffic::record(
+            &event.worker_session_id,
+            &event.session_id,
+            true,
+            &event.notification,
+        );
         return;
     }
     if !run_live_turn_if_idle(
@@ -376,7 +385,7 @@ pub(super) async fn dispatch_swarm_worker_report(
     ).await {
         let queued = queue_soft_interrupt_for_session(
             &event.session_id,
-            format!("{}\n\nReview this worker report and continue coordinating the remaining actionable plan, including assigning available workers their next work.", event.notification),
+            format!("{}\n\nIntegrate results. Continue actionable work or stop idle workers.", event.notification),
             false,
             SoftInterruptSource::System,
             soft_interrupt_queues,
@@ -384,8 +393,15 @@ pub(super) async fn dispatch_swarm_worker_report(
         ).await;
         if !queued {
             crate::logging::warn("Could not queue worker report for coordinator session");
+            return;
         }
     }
+    jcode_base::swarm_traffic::record(
+        &event.worker_session_id,
+        &event.session_id,
+        true,
+        &event.notification,
+    );
 }
 
 pub(super) async fn dispatch_background_task_progress(

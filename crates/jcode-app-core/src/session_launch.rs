@@ -97,7 +97,7 @@ impl SessionSpawnContext {
             ),
         ]);
         for key in ["JCODE_API_SOCKET", "JCODE_NO_AUTO_UPDATE"] {
-            if let Ok(value) = std::env::var(key) {
+            if let Ok(value) = jcode_env::var(key) {
                 env.push((key.to_string(), value));
             }
         }
@@ -138,23 +138,12 @@ mod runtime_context_tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(
-            inside,
-            [
-                "-w",
-                "0",
-                "split-pane",
-                "-p",
-                "Command Prompt",
-                "-d",
-                r"C:\work"
-            ]
-        );
+        assert_eq!(inside, ["-w", "0", "split-pane", "-d", r"C:\work"]);
         let outside: Vec<String> = windows_terminal_resume_args(false, cwd)
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(outside, ["-p", "Command Prompt"]);
+        assert_eq!(outside, ["new-tab", "-d", r"C:\work"]);
     }
 
     #[test]
@@ -173,7 +162,7 @@ mod runtime_context_tests {
 
     fn run_isolated_context_case(mode: &str) -> std::process::Output {
         let parent_home =
-            std::path::PathBuf::from(std::env::var_os("HOME").expect("isolated HOME"));
+            std::path::PathBuf::from(jcode_env::var_os("HOME").expect("isolated HOME"));
 
         let root = parent_home.join(format!(
             "jcode-runtime-context-{}-{}",
@@ -190,7 +179,7 @@ mod runtime_context_tests {
         let jcode_home = root.join("jcode home/it's 🧪");
         let api_socket = root.join("api socket.sock");
         let exe = std::env::current_exe().expect("test binary path");
-        let mut command = std::process::Command::new(exe);
+        let mut command = jcode_env::command(exe);
         command
             .args([
                 "--exact",
@@ -255,18 +244,18 @@ mod runtime_context_tests {
     #[cfg(unix)]
     #[test]
     fn runtime_context_child() {
-        let Ok(mode) = std::env::var("JCODE_CONTEXT_TEST_MODE") else {
+        let Ok(mode) = jcode_env::var("JCODE_CONTEXT_TEST_MODE") else {
             return;
         };
-        let home = std::env::var("JCODE_CONTEXT_TEST_HOME").expect("isolated test home");
+        let home = jcode_env::var("JCODE_CONTEXT_TEST_HOME").expect("isolated test home");
         let jcode_home =
-            std::env::var("JCODE_CONTEXT_TEST_JCODE_HOME").expect("isolated jcode home");
+            jcode_env::var("JCODE_CONTEXT_TEST_JCODE_HOME").expect("isolated jcode home");
         let runtime_dir =
-            std::env::var("JCODE_CONTEXT_TEST_RUNTIME").expect("isolated runtime dir");
+            jcode_env::var("JCODE_CONTEXT_TEST_RUNTIME").expect("isolated runtime dir");
         let xdg_runtime_dir =
-            std::env::var("JCODE_CONTEXT_TEST_XDG_RUNTIME").expect("isolated XDG runtime dir");
+            jcode_env::var("JCODE_CONTEXT_TEST_XDG_RUNTIME").expect("isolated XDG runtime dir");
         let api_socket =
-            std::env::var("JCODE_CONTEXT_TEST_API_SOCKET").expect("isolated API socket");
+            jcode_env::var("JCODE_CONTEXT_TEST_API_SOCKET").expect("isolated API socket");
         let socket = std::path::Path::new(&home).join("connected socket/it's 🧪.sock");
         let context = SessionSpawnContext::default().with_local_runtime(&socket);
         if mode == "custom" {
@@ -412,7 +401,7 @@ pub fn focus_session_via_hook_with_env(
         .split_first()
         .expect("parse_hook_command guarantees at least one part");
 
-    let mut cmd = std::process::Command::new(crate::terminal_launch::expand_home(program));
+    let mut cmd = jcode_env::command(crate::terminal_launch::expand_home(program));
     cmd.args(args)
         .env("JCODE_FOCUS_SESSION_ID", session_id)
         .env("JCODE_FOCUS_TITLE", title)
@@ -455,9 +444,9 @@ pub fn focus_session_window_best_effort_with_env(
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn focus_title_best_effort(title: &str) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let mut cmd = Command::new("sh");
+    let mut cmd = jcode_env::command("sh");
     cmd.arg("-c")
         .arg(
             "sleep 0.4; \
@@ -579,9 +568,9 @@ pub fn spawn_selfdev_in_new_terminal_with_context(
 
 #[cfg(not(unix))]
 fn find_wezterm_gui_binary() -> Option<String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    if let Ok(exe) = std::env::var("WEZTERM_EXECUTABLE") {
+    if let Ok(exe) = jcode_env::var("WEZTERM_EXECUTABLE") {
         let p = std::path::Path::new(&exe);
         let gui = p.with_file_name("wezterm-gui.exe");
         if gui.exists() {
@@ -601,7 +590,7 @@ fn find_wezterm_gui_binary() -> Option<String> {
     }
 
     for bin in &["wezterm-gui", "wezterm"] {
-        if let Ok(output) = Command::new("where")
+        if let Ok(output) = jcode_env::command("where")
             .arg(bin)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -631,7 +620,7 @@ fn find_wezterm_gui_binary() -> Option<String> {
 
 #[cfg(not(unix))]
 fn resume_terminal_candidates_windows() -> Vec<String> {
-    std::env::var("JCODE_RESUME_TERMINAL")
+    jcode_env::var("JCODE_RESUME_TERMINAL")
         .ok()
         .map(|value| {
             value
@@ -644,7 +633,7 @@ fn resume_terminal_candidates_windows() -> Vec<String> {
         .filter(|candidates| !candidates.is_empty())
         .unwrap_or_else(|| {
             // Windows Terminal 안에서 실행 중이면 같은 창의 분할 창으로 여는 wt를 먼저 쓴다.
-            if std::env::var_os("WT_SESSION").is_some() {
+            if jcode_env::var_os("WT_SESSION").is_some() {
                 vec![
                     "wt".to_string(),
                     "wezterm".to_string(),
@@ -661,8 +650,8 @@ fn resume_terminal_candidates_windows() -> Vec<String> {
 }
 
 /// 세션 재개 창을 여는 `wt.exe` 인자. Windows Terminal 안이면 현재 창(`-w 0`)을
-/// 나눠 옆에 띄우고, 밖이면 기존처럼 새 창으로 연다. 분할 요청은 기존 WT 프로세스가
-/// 처리해 wt.exe의 작업 폴더가 전달되지 않으므로 `-d`로 넘긴다.
+/// 나눠 옆에 띄우고, 밖이면 새 탭으로 연다. 요청은 기존 WT 프로세스가 처리해
+/// wt.exe의 작업 폴더가 전달되지 않으므로 `-d`로 넘긴다.
 #[cfg_attr(unix, allow(dead_code))]
 fn windows_terminal_resume_args(
     inside_windows_terminal: bool,
@@ -671,12 +660,11 @@ fn windows_terminal_resume_args(
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     if inside_windows_terminal {
         args.extend(["-w", "0", "split-pane"].map(std::ffi::OsString::from));
+    } else {
+        args.push("new-tab".into());
     }
-    args.extend(["-p", "Command Prompt"].map(std::ffi::OsString::from));
-    if inside_windows_terminal {
-        args.push("-d".into());
-        args.push(cwd.as_os_str().to_owned());
-    }
+    args.push("-d".into());
+    args.push(cwd.as_os_str().to_owned());
     args
 }
 
@@ -713,7 +701,7 @@ pub fn spawn_resume_in_new_terminal_with_context(
     provider_key: Option<&str>,
     context: &SessionSpawnContext,
 ) -> Result<bool> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let mut jcode_args: Vec<String> = Vec::new();
     if let Some(provider_arg) = resume_provider_arg(provider_key) {
@@ -731,15 +719,15 @@ pub fn spawn_resume_in_new_terminal_with_context(
     }
 
     let wezterm_gui = find_wezterm_gui_binary();
-    let alacritty_available = Command::new("where")
+    let alacritty_available = jcode_env::command("where")
         .arg("alacritty")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    let wt_available = std::env::var("WT_SESSION").is_ok()
-        || Command::new("where")
+    let wt_available = jcode_env::var("WT_SESSION").is_ok()
+        || jcode_env::command("where")
             .arg("wt")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -753,7 +741,7 @@ pub fn spawn_resume_in_new_terminal_with_context(
                 let Some(ref wezterm_bin) = wezterm_gui else {
                     continue;
                 };
-                let mut cmd = Command::new(wezterm_bin);
+                let mut cmd = jcode_env::command(wezterm_bin);
                 cmd.args(["start", "--always-new-process", "--"])
                     .arg(exe)
                     .args(&jcode_args)
@@ -768,9 +756,9 @@ pub fn spawn_resume_in_new_terminal_with_context(
                 if !wt_available {
                     continue;
                 }
-                let mut cmd = Command::new("wt.exe");
+                let mut cmd = jcode_env::command("wt.exe");
                 cmd.args(windows_terminal_resume_args(
-                    std::env::var_os("WT_SESSION").is_some(),
+                    jcode_env::var_os("WT_SESSION").is_some(),
                     cwd,
                 ))
                 .arg(exe)
@@ -786,7 +774,7 @@ pub fn spawn_resume_in_new_terminal_with_context(
                 if !alacritty_available {
                     continue;
                 }
-                let mut cmd = Command::new("alacritty");
+                let mut cmd = jcode_env::command("alacritty");
                 cmd.args(["-e"])
                     .arg(exe)
                     .args(&jcode_args)
@@ -841,7 +829,7 @@ pub fn spawn_selfdev_in_new_terminal_with_context(
     provider_key: Option<&str>,
     context: &SessionSpawnContext,
 ) -> Result<bool> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let mut jcode_args: Vec<String> = Vec::new();
     if let Some(provider_arg) = resume_provider_arg(provider_key) {
@@ -862,15 +850,15 @@ pub fn spawn_selfdev_in_new_terminal_with_context(
     }
 
     let wezterm_gui = find_wezterm_gui_binary();
-    let alacritty_available = Command::new("where")
+    let alacritty_available = jcode_env::command("where")
         .arg("alacritty")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    let wt_available = std::env::var("WT_SESSION").is_ok()
-        || Command::new("where")
+    let wt_available = jcode_env::var("WT_SESSION").is_ok()
+        || jcode_env::command("where")
             .arg("wt")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -884,7 +872,7 @@ pub fn spawn_selfdev_in_new_terminal_with_context(
                 let Some(ref wezterm_bin) = wezterm_gui else {
                     continue;
                 };
-                let mut cmd = Command::new(wezterm_bin);
+                let mut cmd = jcode_env::command(wezterm_bin);
                 cmd.args(["start", "--always-new-process", "--"])
                     .arg(exe)
                     .args(&jcode_args)
@@ -898,8 +886,9 @@ pub fn spawn_selfdev_in_new_terminal_with_context(
                 if !wt_available {
                     continue;
                 }
-                let mut cmd = Command::new("wt.exe");
-                cmd.args(["-p", "Command Prompt"])
+                let mut cmd = jcode_env::command("wt.exe");
+                cmd.args(["new-tab", "-d"])
+                    .arg(cwd)
                     .arg(exe)
                     .args(&jcode_args)
                     .current_dir(cwd)
@@ -912,7 +901,7 @@ pub fn spawn_selfdev_in_new_terminal_with_context(
                 if !alacritty_available {
                     continue;
                 }
-                let mut cmd = Command::new("alacritty");
+                let mut cmd = jcode_env::command("alacritty");
                 cmd.args(["-e"])
                     .arg(exe)
                     .args(&jcode_args)

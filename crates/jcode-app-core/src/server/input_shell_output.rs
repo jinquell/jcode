@@ -6,14 +6,14 @@ pub(super) fn build_input_shell_command(command: &str) -> Command {
         let (program, args) = crate::config::config()
             .tools
             .windows_input_shell_invocation(command);
-        let mut cmd = Command::new(program);
+        let mut cmd = jcode_env::tokio_command(program);
         cmd.args(args);
         cmd
     }
 
     #[cfg(not(windows))]
     {
-        let mut cmd = Command::new("bash");
+        let mut cmd = jcode_env::tokio_command("bash");
         cmd.arg("-c").arg(command);
         cmd
     }

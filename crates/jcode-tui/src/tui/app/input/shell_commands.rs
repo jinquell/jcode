@@ -7,14 +7,14 @@ pub(super) fn build_input_shell_command(command: &str) -> std::process::Command 
         let (program, args) = crate::config::config()
             .tools
             .windows_input_shell_invocation(command);
-        let mut cmd = std::process::Command::new(program);
+        let mut cmd = jcode_env::command(program);
         cmd.args(args);
         cmd
     }
 
     #[cfg(not(windows))]
     {
-        let mut cmd = std::process::Command::new("bash");
+        let mut cmd = jcode_env::command("bash");
         cmd.arg("-c").arg(command);
         cmd
     }

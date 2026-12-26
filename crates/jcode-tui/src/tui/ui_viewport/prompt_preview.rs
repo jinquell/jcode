@@ -126,7 +126,7 @@ fn prompt_preview_lines_uncached(
 
 pub(super) fn compute_prompt_preview_line_count(
     wrapped_user_prompt_starts: &[usize],
-    user_prompt_texts: &[String],
+    user_prompt_texts: &[Arc<str>],
     scroll: usize,
     area_width: u16,
     prompt_number_offset: usize,
@@ -160,7 +160,7 @@ pub(super) fn compute_prompt_preview_line_count(
 }
 
 /// Number of previous prompts shown when the expanded prompt history (Alt+E) is on.
-pub(super) const EXPANDED_PROMPT_PREVIEW_COUNT: usize = 6;
+pub(crate) const EXPANDED_PROMPT_PREVIEW_COUNT: usize = 6;
 
 static PROMPT_HISTORY_EXPANDED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -177,7 +177,7 @@ pub(crate) fn toggle_prompt_history_expanded() -> bool {
 /// Last few offscreen prompts, oldest first, as `(number, flattened text)`.
 pub(super) fn expanded_prompt_preview_items(
     wrapped_user_prompt_starts: &[usize],
-    user_prompt_texts: &[String],
+    user_prompt_texts: &[Arc<str>],
     scroll: usize,
     prompt_number_offset: usize,
 ) -> Vec<(String, String)> {
@@ -202,7 +202,7 @@ pub(super) fn expanded_prompt_preview_items(
 pub(super) fn compute_max_scroll_with_prompt_preview(
     total_lines: usize,
     wrapped_user_prompt_starts: &[usize],
-    user_prompt_texts: &[String],
+    user_prompt_texts: &[Arc<str>],
     area: Rect,
     pinned_todo_lines: u16,
     prompt_number_offset: usize,

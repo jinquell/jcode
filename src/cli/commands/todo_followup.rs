@@ -2,6 +2,37 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+pub(super) fn run_command_auto_poke_enabled() -> bool {
+    let Ok(value) = jcode_env::var("JCODE_RUN_AUTO_POKE") else {
+        return crate::config::config().features.auto_poke;
+    };
+    let value = value.trim().to_ascii_lowercase();
+    !matches!(value.as_str(), "0" | "false" | "off" | "no")
+}
+
+pub(super) fn run_command_auto_poke_max_turns() -> Option<usize> {
+    let Ok(value) = jcode_env::var("JCODE_RUN_AUTO_POKE_MAX_TURNS") else {
+        return None;
+    };
+    match value.trim().parse::<usize>() {
+        Ok(0) => None,
+        Ok(limit) => Some(limit),
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Ignoring invalid JCODE_RUN_AUTO_POKE_MAX_TURNS: {error}"
+            ));
+            None
+        }
+    }
+}
+
+pub(super) fn run_command_auto_poke_limit_reached(
+    turns_completed: usize,
+    max_turns: Option<usize>,
+) -> bool {
+    max_turns.is_some_and(|max_turns| turns_completed >= max_turns)
+}
+
 #[derive(Debug)]
 pub(super) enum RunAutoPokeFollowUp {
     Incomplete {
@@ -18,6 +49,39 @@ pub(super) enum RunAutoPokeFollowUp {
     GateDigest {
         message: String,
     },
+}
+
+pub(super) const MAX_DELIVERY_ATTEMPTS: usize = 10;
+
+/// Keep a run-wide budget even when the agent alternates goal snapshots.
+#[derive(Default)]
+pub(super) struct RunDeliveryBudget {
+    sent: BTreeSet<String>,
+}
+
+impl RunDeliveryBudget {
+    pub(super) fn follow_up(
+        &mut self,
+        todos: &[crate::todo::TodoItem],
+        goals: impl FnOnce() -> Vec<crate::todo::TodoGoal>,
+        turn_limit_reached: bool,
+    ) -> Option<Result<String, &'static str>> {
+        // Existing incomplete-work and pause handling takes precedence.
+        if todos.iter().any(crate::todo::is_incomplete_todo) {
+            return None;
+        }
+        let message = crate::todo::undelivered_goal_message(todos, &goals())?;
+        Some(if turn_limit_reached {
+            Err("turn_limit")
+        } else if self.sent.contains(&message) {
+            Err("unchanged_delivery")
+        } else if self.sent.len() >= MAX_DELIVERY_ATTEMPTS {
+            Err("delivery_attempt_limit")
+        } else {
+            self.sent.insert(message.clone());
+            Ok(message)
+        })
+    }
 }
 
 pub(super) fn run_todos(session_id: &str) -> Vec<crate::todo::TodoItem> {
@@ -101,7 +165,15 @@ pub(super) fn run_actionable_poke_message(
 }
 
 pub(super) fn run_goals(session_id: &str) -> Vec<crate::todo::TodoGoal> {
-    crate::todo::load_goals(session_id).unwrap_or_default()
+    match crate::todo::load_goals(session_id) {
+        Ok(goals) => goals,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Cannot load headless goals for {session_id}: {error}"
+            ));
+            Vec::new()
+        }
+    }
 }
 
 pub(super) fn run_user_auth_notice(todos: &[crate::todo::TodoItem]) -> Option<String> {
@@ -325,11 +397,24 @@ pub(super) fn take_run_gate_digest(session_id: &str, already_delivered: bool) ->
     if observations.is_empty() {
         return None;
     }
+    let (plan, goals) = run_review_context(session_id)?;
+    let digest = crate::todo::build_gate_digest(&observations, &plan, &goals);
+    if let Err(error) = crate::todo::clear_gate_observations(session_id) {
+        crate::logging::warn(&format!(
+            "Cannot clear quality observations for {session_id}: {error}"
+        ));
+    }
+    digest
+}
+
+fn run_review_context(
+    session_id: &str,
+) -> Option<(crate::todo::TodoPlan, Vec<crate::todo::TodoGoal>)> {
     let plan = match crate::todo::load_plan(session_id) {
         Ok(plan) => plan,
         Err(error) => {
             crate::logging::warn(&format!(
-                "Cannot load quality review plan for {session_id}: {error}"
+                "Cannot load todo review plan for {session_id}: {error}"
             ));
             return None;
         }
@@ -338,18 +423,12 @@ pub(super) fn take_run_gate_digest(session_id: &str, already_delivered: bool) ->
         Ok(goals) => goals,
         Err(error) => {
             crate::logging::warn(&format!(
-                "Cannot load quality review goals for {session_id}: {error}"
+                "Cannot load todo review goals for {session_id}: {error}"
             ));
             return None;
         }
     };
-    let digest = crate::todo::build_gate_digest(&observations, &plan, &goals);
-    if let Err(error) = crate::todo::clear_gate_observations(session_id) {
-        crate::logging::warn(&format!(
-            "Cannot clear quality observations for {session_id}: {error}"
-        ));
-    }
-    digest
+    Some((plan, goals))
 }
 
 /// Consume the observation log only once the turn has actually ended.

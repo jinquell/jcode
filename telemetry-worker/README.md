@@ -153,23 +153,84 @@ billed pay-as-you-go. The worker uses an 8 GB soft limit, leaving 2 GB of
 headroom for pruning to catch up before the 10 GB hard cap. At the old free-plan cap every insert failed and
 telemetry silently stopped (June 2026: ~3 days lost). Defenses, in order:
 
-- The worker observes `meta.size_after` on every D1 write. Past the soft
-  budget limit (`D1_SOFT_LIMIT_BYTES`) it
+- The worker observes `meta.size_after` on event writes and scheduled size
+  checks. Past the soft budget limit (`D1_SOFT_LIMIT_BYTES`) it
   triggers an **emergency prune** (halved retention windows, rate-limited to
-  one per 10 minutes per isolate) instead of waiting for the nightly cron.
-- If an insert fails with a SQLITE_FULL-class error, the emergency prune runs
-  immediately, bounding a June-style outage to minutes instead of days.
-- The nightly cron re-checks size after the normal prune and escalates to the
-  emergency prune if still over the soft limit.
-- If a D1 insert still fails, the request returns `{ok, durable:false,
-  firehose:true}` instead of a 500, because the event was captured in the
-  firehose.
-- `GET /v1/health` reports `db_size_bytes` vs the soft limit for external
-  monitoring.
+  one per 10 minutes per isolate) instead of waiting for the hourly cron.
+- A recognized SQLITE_FULL-class error can also trigger an emergency event
+  prune. This does not free space held by old usage receipts.
+- Hourly retention gives each event family its own bounded deletion budget,
+  so a busy `turn_end` family cannot starve `session_start` or later families.
+  Each family gets two 2,000-row batches per hour (up to 96,000 expired rows
+  per day), about four times the busiest raw family's measured 24,199 daily
+  events on November 13, 2026. This is measured headroom, not unlimited scaling.
+  Attribution expiry uses bounded detail-driven indexed lookups instead of
+  materializing old IDs from the entire event history.
+  The separate 04:17 UTC nightly job still performs account expiry, activity
+  repair and model-price synchronization once per day.
+- Every five minutes a separate job expires only main-database usage receipts
+  older than eight days, beyond the seven-day client replay window. It uses
+  the creation-time index in batches of 250, spaced 1.7 seconds apart. This
+  limits the job to 1,500 candidates per ten-second window. It stops on a
+  short batch or after 160 batches, and starts no query more than 280 seconds
+  after the scheduled tick. An overload gets one retry after the cooldown if
+  time remains. It never changes usage totals or shortens
+  the receipt window under pressure. Check the oldest receipt with
+  `SELECT datetime(min(created_at), 'unixepoch') FROM usage_report_ledger`.
+  Deploy the handler before adding its trigger. Remove that trigger before
+  rolling back to a version that treats every tick as event maintenance.
+- Both the main and bulk databases are independently observed and protected.
+  Scheduled retention re-checks both sizes and escalates a pressured database
+  using its existing emergency policy.
+- Ordinary events can return `{ok, durable:false, firehose:true}` when D1
+  fails. Usage reports instead return 503 until storage confirms the receipt.
+  A firehose write alone cannot release a client's durable outbox entry.
+- `GET /v1/health` retains the existing soft-limit fields and additionally
+  reports the hard cap and bulk pressure. The 8 GB soft limit is a cleanup
+  guardrail, not D1's 10 GB hard capacity.
 
-Note: D1 has no `VACUUM`, so the file never shrinks; deletes only free pages
-internally for reuse. If bloat itself becomes the problem, rotate to a fresh
-database (create new D1 DB, copy live rows, repoint `wrangler.toml`).
+**Usage reports returning 503:** Check the main database over several
+five-minute ticks. This read-only query measures the last completed UTC
+interval, capped at 40,000 new receipts. A duplicate ACK is not a new receipt.
+
+```sql
+SELECT count(*) AS receipts FROM (
+  SELECT created_at FROM usage_report_ledger INDEXED BY idx_usage_report_ledger_created
+  WHERE created_at >= (unixepoch() / 300) * 300 - 300
+    AND created_at <  (unixepoch() / 300) * 300
+  LIMIT 40000
+);
+```
+
+Compare the oldest receipt, new receipts, `/v2/usage` 503s and the gateway's
+pending file count together. An advancing oldest timestamp alone does not mean
+the backlog is draining. Do not run a second cleanup job against a busy store.
+
+**Raw event retention**, from `telemetry-worker/`:
+
+```sh
+# Read-only live health, no credentials required.
+node scripts/run-retention.mjs
+# Writes to both stores. Can trigger emergency (halved) event windows.
+# This hourly pass does NOT run usage receipt expiry.
+# Uses CLOUDFLARE_API_TOKEN or the current Wrangler OAuth login.
+node scripts/run-retention.mjs --apply
+```
+
+The catch-up runner reuses the worker's scheduled handler instead of keeping a
+second deletion policy. It backs off on D1 overload (code 7429) and circuit-breaks
+an exhausted database after bounded retries rather than flooding it. Its summary
+reports changed rows, failures and retries, and failures produce a nonzero exit.
+It does not migrate databases or delete permanent lifecycle anchors.
+Check failures and the oldest retained events before considering another pass.
+A stable reported size immediately after cleanup is not by itself evidence of
+failure. Verify expired-row counts, continued ingestion, and subsequent size
+observations together.
+
+Do not rely on manual `VACUUM` to recover capacity. If retention can no longer
+keep up or durable history approaches the budget, plan a verified migration or
+new shard (create the database, copy and verify live rows, then update bindings).
+Do not repoint a binding before its schema and required data are ready.
 
 ## Setup
 
@@ -405,13 +466,29 @@ The existing `/v1/event` endpoint remains compatible with legacy reports. Its mo
 keep `agent`, `compaction`, and `sidecar` sources separate. These are distinct
 response categories, not alternative copies of session totals. Input is already
 normalized to **uncached, disjoint tokens** before ingestion, so total tokens are
-input + output + cache read + cache creation. Do not subtract cache reads again,
+input + output + cache read + cache creation. Do not subtract either cache bucket again,
 regardless of `model_prices.input_includes_cache_read`. Exact `tokens` and
 `unpriced_tokens` accompany rounded billion-token display columns. CI is excluded.
 The old `daily_model_usage` rollup contains provider-native, mixed cache
 semantics and is deliberately excluded. Do not backfill v2 by copying its
 counters or silently combine the two contracts. V2 coverage starts with the
 versioned client/server rollout, not the start of historical telemetry.
+
+New reports add optional `requested_model` and `resolved_model` labels. The
+requested label preserves the original request alias. Resolution is populated
+only from a provider response, not inferred from pricing or alias mappings.
+`model` is the effective response ID when resolved, otherwise the requested
+label. Ingestion uses this effective ID for per-model aggregates and appends both
+labels to the dedicated usage firehose. Migration 0032 adds the coarse
+`daily_model_attribution_v1` rollup keyed by contract version, date, source,
+provider, effective model, requested model, resolved model, build channel and CI.
+It includes response counts and all token buckets. Empty resolution means
+unknown. Both canonical usage and attribution aggregate atomically before all
+model strings and token payloads are cleared from the receipt ledger. Metadata
+is not stored per response. Reports without metadata remain accepted and create
+no attribution rows. Neither historical aggregates nor session-end
+`model_end` are rewritten as resolved IDs. Apply migration 0032 before deploying
+the updated worker. Client integration and deployment are separate steps.
 
 `npm run token-value` and `npm run token-value:daily` are **legacy session-end
 estimates**, retained for historical context. They read only `session_end`, not
@@ -423,23 +500,53 @@ totals to `model-usage` or union their rows with response usage**, even during a
 rollout with mixed client versions. Keep the series separately labeled rather
 than guessing a cutover or deduplicating unrelated granularities.
 
+Lifecycle token fields are optional. A client that saw only a remote agent's
+last response cannot supply complete turn or session counts. D1 preserves
+absent or invalid counters as SQL `NULL` in `events` and `turn_details`, not
+as measured zeros. Older rows written with zero defaults cannot be repaired
+from those values. The main Analytics Engine firehose has numeric-only slots
+for input, output and total, with zero placeholders and no cache buckets.
+Do not use that stream as evidence of token coverage or as a second ledger.
+
 Setup:
 
 ```bash
 npm run migrate:model-prices   # creates model_prices (migration 0023)
 npm run sync:model-prices      # fills it from https://models.dev/api.json
-npm run token-value:fresh      # refresh prices, then run the dashboard (recommended)
+npm run token-value:fresh      # writes prices to D1, then runs the legacy dashboard
 npm run token-value            # dashboard using prices already stored in D1
 npm run token-value:daily      # legacy per-day estimates, in date order
 npm run migrate:model-usage    # legacy response rollup table (migration 0027)
 npx wrangler d1 execute jcode-telemetry --remote --file=migrations/0031_usage_report_receipts.sql
-npm run model-usage            # authoritative v2 response rollup, by month/source
+npx wrangler d1 execute jcode-telemetry --remote --file=migrations/0032_usage_model_attribution.sql
+npm run model-usage            # authoritative v2 response rollup, stored D1 prices
 ```
 
-`npm run token-value:fresh` refreshes remote D1 price mappings before running the
-legacy panels. Refresh prices before quoting either dashboard, but a successful
-sync does not guarantee coverage for response-only labels, private aliases, or
-missing bucket rates. Inspect the coverage columns, not just the command result.
+**Read-only current prices (v2 only).** If D1 is full (error 7500) or a price
+refresh failed, stored `model_prices` may be stale. The ordinary dashboards
+warn on stderr but do not check freshness. From `telemetry-worker/` with Node
+22.13+ (`node:sqlite`) and Wrangler read access, run:
+
+```bash
+npm run model-usage -- --current-prices
+npm run --silent model-usage -- --current-prices --json
+```
+
+This covers **the previous UTC calendar month and the current month through
+today**. One indexed D1 `SELECT` groups non-CI `daily_model_usage_v2` counts by
+month, source, model, provider and which token buckets were used. No raw events,
+session IDs or user records are fetched. The script downloads the models.dev
+catalog without sending any labels, uses the shared resolver (including native
+list rates), and runs `model-usage.sql` in local in-memory SQLite. It neither
+reads nor writes D1 prices. An unavailable or too-small catalog, failed read or
+truncated aggregate (limit 50,000 groups) fails the report instead of falling
+back to stale prices.
+
+These are **current list-price equivalents**, not historical rates or a repair
+of missing usage. A missing rate for a used bucket leaves the whole affected
+rollup row unpriced, without excluding rows that didn't use that bucket.
+Inspect `unpriced_tokens` before quoting `list_usd`, even after a successful
+price sync. The read-only option does not apply to legacy session estimates.
 
 `npm run token-value:daily` is the plain time series when all you want is
 "dollars per day": one row per day with the tokens, sessions, and distinct
@@ -448,13 +555,23 @@ tracked tokens-per-user almost exactly (coefficient of variation 0.147 vs
 0.142 over a 10-day sample): the blended rate per million tokens barely moves,
 so it was the same series twice in different units.
 
-`scripts/sync-model-prices.mjs` reads the model labels actually observed in
-telemetry (`events.model_end` on `session_end` rows) and matches each one to a
-models.dev price, normalizing the gateway aliases users produce
-(`cc/claude-opus-5`, `openai/gpt-5.6-sol`, `claude-opus-4-5-20251101`,
-`...-4-8@Anthropic`, `-xhigh` effort suffixes). Re-run it after new models
-appear; it is an idempotent upsert. Coverage changes as models and gateway
-aliases change. Do not rely on a fixed historical coverage percentage.
+`scripts/sync-model-prices.mjs` and the nightly worker share `src/model-pricing.js`.
+They discover labels in `session_end` and both response rollups. This is label
+discovery only, not a combined usage series. Current native GPT-5.6, GPT-6 and
+Claude 5 releases enumerated in `NATIVE_LIST_RATES` use the CLI's published
+standard, short-context reference prices, including supported dated snapshots.
+Anthropic writes use the five-minute list rate. The rollups cannot reconstruct
+request sizes, service tiers or cache retention premiums. Keep this table in
+sync with `crates/jcode-provider-core/src/pricing.rs` and
+`crates/jcode-base/src/provider/usage_pricing.rs` when prices change.
+
+Other releases use models.dev rates after normalizing gateway labels such as
+`cc/claude-opus-5`, `openai/gpt-5.6-sol`, `...-4-8@Anthropic` and `-xhigh`
+effort suffixes. Unavailable or invalid bucket rates stay NULL, including cache
+reads and writes. Refresh the full reporting window after changing a mapping:
+an upsert repairs old inferred rates only on refreshed labels. The manual
+default is 30 days (`--days=60` for the whole daily series), the nightly
+default is three. Neither rewrites usage records.
 
 To investigate missing prices without modifying production, export the full
 unmatched-label list, ranked by volume, with the observed providers:
@@ -463,10 +580,11 @@ unmatched-label list, ranked by volume, with the observed providers:
 node scripts/sync-model-prices.mjs --dry-run --days=90 --report-json=unpriced.json
 ```
 
-The report counts every model/provider pair, even when the same label occurs
-under several providers. Its denominator is **raw reported token counters**,
-which may contain overlapping cache counts, not normalized billable tokens or
-the percentage of dollar value covered. Empty usage reports unknown coverage.
+The report uses **non-CI contract-v2 responses** within the requested date
+window (migration 0031). Legacy sessions and older rollups discover labels but
+never add to coverage. Every used token bucket must have an explicit catalog
+or free rate. A family guess is not coverage. Empty usage reports unknown
+coverage. The report previews the current mapping, not historical billing.
 `--dry-run` performs remote reads and writes the requested local report only.
 Without `--dry-run`, the command still updates production prices as usual.
 
@@ -484,12 +602,15 @@ There are two distinct fixes for unmatched labels:
 
 Three things to know before quoting the number:
 
-- **Legacy cache accounting is provider-specific.** The session-end dashboards
-  subtract cache reads from input, clamped to zero, only when
-  `model_prices.input_includes_cache_read = 1`. They use the same corrected token
-  denominator for totals and coverage. Unknown model mappings cannot establish
-  cache semantics, so legacy totals for those labels remain estimates. The
-  response rollup is already disjoint and must not use this correction.
+- **Legacy cache accounting is provider-specific.** For OpenAI-compatible,
+  Gemini and other inclusive transports, fresh input is `max(input - cache read
+  - cache creation, 0)`. Claude and Bedrock inputs are already disjoint. The
+  session's `provider_end` determines the convention even before a price sync
+  and when the same model runs on different transports. A model price flag
+  cannot establish the wire format. Missing or contradictory counters, unknown
+  cache overlap, and hosted client mirrors count as `incomplete_sessions`.
+  Known model or provider switches are not priced at the final label's rate.
+  Never apply legacy corrections to the already disjoint response rollup.
 - **It is list-price equivalent, not spend.** It is neither revenue, an actual
   bill nor COGS. Prices are current model-label mappings, not historical,
   provider-route, service-tier or context-tier billing records.
@@ -501,11 +622,14 @@ Three things to know before quoting the number:
   guesses are used. Known explicit free rows count toward coverage.
 
 `priced_token_pct` (legacy panels) and `priced_pct` (legacy daily series) measure
-fully priced token coverage, including known free traffic. Empty token totals
-have NULL percentage, not 100%. `model-usage` exposes exact unpriced counts as
-well as rounded billions. Dollar totals include only fully priced rows and can
-therefore omit partially priced usage. Refreshing cannot resolve ambiguous
-private aliases by itself.
+fully priced token coverage, including known free traffic. A window with
+incomplete sessions or no tokens has NULL coverage, not 100%. Token and dollar
+sums are known subtotals. Incomplete session counts are actual window counts,
+not scaled estimates, even for projected rows. `model-usage` exposes exact unpriced counts as
+well as rounded billions. Dollar totals include only fully priced usage. A
+group with no fully priced tokens reports NULL (blank in the table), not $0.
+Mixed groups show the known subtotal alongside the count of omitted tokens.
+Refreshing cannot resolve ambiguous private aliases by itself.
 
 Legacy daily dates are UTC session-end dates. The headline windows are rolling
 24 hours, 7 days and 30 days, not calendar-day approximations. The daily series
@@ -517,7 +641,7 @@ SQLite with migrations 0023, 0027 and 0031, including isolation from the legacy
 response rollup:
 
 ```bash
-node --test test/token-value.test.mjs
+node --test test/token-value.test.mjs test/model-pricing.test.mjs
 ```
 
 
@@ -787,7 +911,7 @@ wrangler d1 execute jcode-telemetry --command "WITH links AS (SELECT DISTINCT te
 - Use `meaningful_release_active` for headline product usage. It excludes local/dev/git-checkout traffic and open/close sessions with no meaningful lifecycle activity.
 - For the cleanest headline numbers, prefer the `*_noci` columns, which additionally exclude `is_ci = 1` traffic. Ephemeral CI runners mint a fresh `telemetry_id` per job, so unfiltered they look like brand-new users and installs, inflating active-user/install counts and depressing retention. The client also skips the `install` event under CI, so historical CI installs (before that ships) are the main residual source; the rollup's `last_is_ci` flag lets dashboards filter the rest. Raw events stay tagged (not dropped) so CI crash/error signal is still queryable.
 - Meaningful activity is derived from `session_end`/`session_crash` **and** `turn_end` events. A `turn_end` only fires after a real user turn completes, so counting it keeps the metric accurate for users whose `session_end` is lost (process killed, machine shutdown, dropped final flush, or a session still open at UTC midnight).
-- **Retention pruning**: D1 hard-caps databases at 500 MB. When the cap is hit, every insert fails with HTTP 500 and telemetry silently stops being recorded (this happened in June 2026; ~3 days of events were lost). The worker now runs a nightly cron (`scheduled` handler, see `RETENTION_DAYS` in `src/worker.js`) that prunes high-volume raw rows: `turn_end`/`session_start`/`onboarding_step` after 30 days, `upgrade` after 60, `auth_success` after 180, `session_end`/`session_crash` after 365, `web_pageview`/`subscription_router_error` after 90, `web_cta_click`/`subscription_budget_exhausted` after 365, `subscription_login` after 180. `install`, `feedback`, `subscription_activated`, and `account_linked` rows are never pruned.  Because of this, **historical user/DAU queries must read `daily_active_users`, not raw `events`** - the rollup is backfilled across full history (migration 0014) and maintained at insert time.
+- **Retention pruning**: D1 hard-caps databases at 10 GB on Workers Paid (500 MB on Free). When the cap is hit, every insert fails with HTTP 500 and telemetry silently stops being recorded (this happened in June 2026; ~3 days of events were lost). The worker now runs hourly bounded retention (`scheduled` handler, see `RETENTION_DAYS` in `src/worker.js`) that prunes high-volume raw rows: `turn_end`/`session_start`/`onboarding_step` after 30 days, `upgrade` after 60, `auth_success` after 180, `session_end`/`session_crash` after 365, `web_pageview`/`subscription_router_error` after 90, `web_cta_click`/`subscription_budget_exhausted` after 365, `subscription_login` after 180. `install`, `feedback`, `subscription_activated`, and `account_linked` rows are never pruned.  Because of this, **historical user/DAU queries must read `daily_active_users`, not raw `events`** - the rollup is backfilled across full history (migration 0014) and maintained at insert time.
 - **D1 100-column cap**: production `events` has 98 columns after migration 0016 and D1 refuses `ALTER TABLE ADD COLUMN` past 100 (`too many columns`). Migration 0005's per-turn/session-cadence columns never applied to production `events`; migration 0013 moved those fields into `turn_details`/`session_details`, and migration 0016 put the web beacon fields in `web_details` for the same reason. Do not add new columns to `events`; add them to the detail tables.
 - Raw events remain the source of truth within their retention windows. The `daily_active_users` table is an ingest-time rollup for cheap dashboard queries and is the durable record beyond those windows.
 - The worker uses `INSERT OR IGNORE` keyed by `event_id`; rollups and detail rows are updated only when the canonical raw event insert succeeds, so client retries do not inflate counts.

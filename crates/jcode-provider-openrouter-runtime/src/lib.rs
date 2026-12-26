@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! OpenRouter / OpenAI-compatible provider runtime (aggregator with
 //! provider-routing features, plus direct profile endpoints like DeepSeek and
 //! NVIDIA NIM), moved out of `jcode-base` so provider edits compile only this
@@ -30,7 +31,7 @@ use jcode_base::provider_catalog::{
     resolve_openai_compatible_profile,
 };
 use jcode_message_types::{CacheControl, ContentBlock, Message, Role, StreamEvent, ToolDefinition};
-use jcode_provider_core::{EventStream, Provider};
+use jcode_provider_core::{CatalogDefault, EventStream, Provider};
 pub use jcode_provider_openrouter::{
     EndpointInfo, ModelInfo, ModelPricing, ModelTimestampIndex, ProviderRouting,
     all_model_timestamps, load_endpoints_disk_cache_public, load_model_pricing_disk_cache_public,
@@ -72,7 +73,7 @@ const OPENROUTER_TRANSPORT_STATE_ENV: &str = "JCODE_OPENROUTER_TRANSPORT_STATE";
 /// Default model (Claude Opus via OpenRouter). Once the live catalog loads,
 /// [`OpenRouterProvider::promote_placeholder_default_model`] can replace it
 /// with a newer flagship OpenRouter serves.
-const DEFAULT_MODEL: &str = "anthropic/claude-opus-5.5";
+const DEFAULT_MODEL: &str = jcode_provider_core::models::DEFAULT_OPENROUTER_MODEL;
 
 /// Which model should replace the placeholder default, if any. Pure so it can
 /// be tested without a network catalog.
@@ -103,7 +104,7 @@ fn explicit_openrouter_runtime_configured() -> bool {
         "JCODE_OPENROUTER_DYNAMIC_BEARER_PROVIDER",
     ]
     .iter()
-    .any(|var| std::env::var_os(var).is_some())
+    .any(|var| jcode_env::var_os(var).is_some())
 }
 
 fn autodetected_openai_compatible_profile()
@@ -142,7 +143,7 @@ fn autodetected_openai_compatible_profile()
 }
 
 fn configured_api_base() -> String {
-    let raw = std::env::var("JCODE_OPENROUTER_API_BASE")
+    let raw = jcode_env::var("JCODE_OPENROUTER_API_BASE")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -158,7 +159,7 @@ fn configured_api_base() -> String {
 }
 
 fn configured_api_key_name() -> String {
-    let raw = std::env::var("JCODE_OPENROUTER_API_KEY_NAME")
+    let raw = jcode_env::var("JCODE_OPENROUTER_API_KEY_NAME")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -176,7 +177,7 @@ fn configured_api_key_name() -> String {
 }
 
 fn configured_env_file_name() -> String {
-    let raw = std::env::var("JCODE_OPENROUTER_ENV_FILE")
+    let raw = jcode_env::var("JCODE_OPENROUTER_ENV_FILE")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -206,7 +207,7 @@ fn load_named_profile_api_key(
         return load_api_key_from_env_or_config(env_key, env_file);
     }
 
-    std::env::var(env_key)
+    jcode_env::var(env_key)
         .ok()
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
@@ -221,7 +222,7 @@ fn parse_env_bool(value: &str) -> Option<bool> {
 }
 
 fn provider_features_enabled(api_base: &str) -> bool {
-    if let Ok(raw) = std::env::var("JCODE_OPENROUTER_PROVIDER_FEATURES") {
+    if let Ok(raw) = jcode_env::var("JCODE_OPENROUTER_PROVIDER_FEATURES") {
         if let Some(value) = parse_env_bool(&raw) {
             return value;
         }
@@ -234,7 +235,7 @@ fn provider_features_enabled(api_base: &str) -> bool {
 }
 
 fn model_catalog_enabled() -> bool {
-    if let Ok(raw) = std::env::var("JCODE_OPENROUTER_MODEL_CATALOG") {
+    if let Ok(raw) = jcode_env::var("JCODE_OPENROUTER_MODEL_CATALOG") {
         if let Some(value) = parse_env_bool(&raw) {
             return value;
         }
@@ -253,7 +254,7 @@ enum AuthHeaderMode {
 }
 
 fn configured_auth_header_mode() -> AuthHeaderMode {
-    let Some(raw) = std::env::var("JCODE_OPENROUTER_AUTH_HEADER")
+    let Some(raw) = jcode_env::var("JCODE_OPENROUTER_AUTH_HEADER")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| !v.is_empty())
@@ -275,7 +276,7 @@ fn configured_auth_header_mode() -> AuthHeaderMode {
 }
 
 fn configured_auth_header_name() -> HeaderName {
-    let raw = std::env::var("JCODE_OPENROUTER_AUTH_HEADER_NAME")
+    let raw = jcode_env::var("JCODE_OPENROUTER_AUTH_HEADER_NAME")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -290,14 +291,14 @@ fn configured_auth_header_name() -> HeaderName {
 }
 
 fn configured_dynamic_bearer_provider() -> Option<String> {
-    std::env::var("JCODE_OPENROUTER_DYNAMIC_BEARER_PROVIDER")
+    jcode_env::var("JCODE_OPENROUTER_DYNAMIC_BEARER_PROVIDER")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| !v.is_empty())
 }
 
 fn configured_allow_no_auth() -> bool {
-    std::env::var("JCODE_OPENROUTER_ALLOW_NO_AUTH")
+    jcode_env::var("JCODE_OPENROUTER_ALLOW_NO_AUTH")
         .ok()
         .and_then(|raw| parse_env_bool(&raw))
         .or_else(|| {
@@ -350,7 +351,7 @@ impl OpenRouterTransportState {
         }
 
         if Self::runtime_provider_is_direct_compatible(runtime_provider.as_deref())
-            || std::env::var_os("JCODE_NAMED_PROVIDER_PROFILE").is_some()
+            || jcode_env::var_os("JCODE_NAMED_PROVIDER_PROFILE").is_some()
         {
             return Self::DirectApiKey;
         }
@@ -364,7 +365,7 @@ impl OpenRouterTransportState {
     }
 
     fn from_env_marker() -> Option<Self> {
-        let raw = std::env::var(OPENROUTER_TRANSPORT_STATE_ENV).ok()?;
+        let raw = jcode_env::var(OPENROUTER_TRANSPORT_STATE_ENV).ok()?;
         let value = raw.trim().to_ascii_lowercase();
         if value.is_empty() {
             return None;
@@ -488,37 +489,9 @@ impl ProviderAuth {
     }
 }
 
-fn add_cache_breakpoint(messages: &mut [Message]) -> bool {
-    let mut cache_index = None;
-    for (idx, msg) in messages.iter().enumerate().rev() {
-        if let Role::User = msg.role
-            && msg
-                .content
-                .iter()
-                .any(|b| matches!(b, ContentBlock::Text { .. }))
-        {
-            cache_index = Some(idx);
-            break;
-        }
-    }
-
-    let Some(idx) = cache_index else {
-        return false;
-    };
-
-    let msg = &mut messages[idx];
-    for block in msg.content.iter_mut().rev() {
-        if let ContentBlock::Text { cache_control, .. } = block {
-            if cache_control.is_none() {
-                *cache_control = Some(CacheControl::ephemeral(None));
-            }
-            return true;
-        }
-    }
-
-    false
-}
-
+#[path = "lib_cache_breakpoints.rs"]
+mod cache_breakpoints;
+use cache_breakpoints::*;
 fn models_fingerprint(models: &[ModelInfo]) -> String {
     serde_json::to_string(models).unwrap_or_default()
 }
@@ -602,30 +575,11 @@ fn finish_profile_catalog_refresh(profile_id: &str) {
     }
 }
 
-/// Exponential backoff for repeatedly failing catalog refreshes: 60s, 2m, 4m,
-/// ... capped at one hour. A single success resets the profile to the base
-/// retry interval.
-fn profile_catalog_retry_delay_secs(consecutive_failures: u32) -> u64 {
-    const MAX_RETRY_SECS: u64 = 60 * 60;
-    MODEL_CATALOG_REFRESH_RETRY_SECS
-        .saturating_mul(1u64 << consecutive_failures.min(8))
-        .min(MAX_RETRY_SECS)
-}
-
-fn finish_profile_catalog_refresh_with_outcome(profile_id: &str, succeeded: bool) {
-    if let Ok(mut state) = global_profile_catalog_refresh().lock() {
-        state.in_flight.remove(profile_id);
-        if succeeded {
-            state.consecutive_failures.remove(profile_id);
-        } else {
-            let entry = state
-                .consecutive_failures
-                .entry(profile_id.to_string())
-                .or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
-    }
-}
+#[path = "catalog_retry.rs"]
+mod catalog_retry;
+use catalog_retry::{
+    finish_profile_catalog_refresh_with_outcome, profile_catalog_retry_delay_secs,
+};
 
 pub fn maybe_schedule_openai_compatible_profile_catalog_refresh(
     profile: jcode_base::provider_catalog::OpenAiCompatibleProfile,
@@ -820,6 +774,9 @@ type AuthResolver = Arc<dyn Fn() -> anyhow::Result<ProviderAuth> + Send + Sync>;
 pub struct OpenRouterProvider {
     client: Client,
     model: Arc<RwLock<String>>,
+    /// Only an unconfigured, unused built-in model may follow the catalog.
+    /// Clear under the model lock even when the chosen ID equals DEFAULT_MODEL.
+    catalog_default: CatalogDefault,
     reasoning_effort: Arc<RwLock<Option<String>>>,
     api_base: String,
     auth: AuthResolver,
@@ -991,6 +948,27 @@ impl OpenRouterProvider {
             .unwrap_or_default()
     }
 
+    async fn model_for_request(&self, messages: &[Message], resume: Option<&str>) -> String {
+        if !self.catalog_default.pending() {
+            return self.model.read().await.clone();
+        }
+        // A background fetch (or a sibling fork) can have updated the shared
+        // cache since startup. Never wait on the network to start a turn.
+        let mut model = self.model.write().await;
+        if self.catalog_default.take_first_turn(messages, resume)
+            && let Ok(cache) = self.models_cache.try_read()
+            && cache.fetched
+            && let Some(best) = select_promoted_default(
+                self.profile_id.as_deref().unwrap_or("openrouter"),
+                &model,
+                &cache.models,
+            )
+        {
+            *model = best;
+        }
+        model.clone()
+    }
+
     fn model_reasoning_config(&self) -> Option<&(Option<bool>, Option<String>)> {
         let model = self.model_snapshot().trim().to_ascii_lowercase();
         self.static_reasoning_config.get(&model)
@@ -1000,6 +978,14 @@ impl OpenRouterProvider {
         self.model_reasoning_config().and_then(|config| config.0)
     }
 
+    fn configured_compat_effort() -> &'static str {
+        jcode_base::config::config()
+            .provider
+            .openai_reasoning_effort
+            .as_deref()
+            .unwrap_or("low")
+    }
+
     fn configured_effort_for_model(&self) -> Option<String> {
         self.model_reasoning_config()
             .and_then(|config| config.1.clone())
@@ -1007,10 +993,7 @@ impl OpenRouterProvider {
                 if self.builtin_azure {
                     jcode_base::auth::azure::load_reasoning_effort()
                 } else {
-                    jcode_base::config::config()
-                        .provider
-                        .openai_reasoning_effort
-                        .clone()
+                    Some(Self::configured_compat_effort().into())
                 }
             })
             .and_then(|effort| self.normalize_reasoning_effort_for_self(&effort))
@@ -1049,17 +1032,12 @@ impl OpenRouterProvider {
         if !supported {
             return None;
         }
-        jcode_base::config::config()
-            .provider
-            .openai_reasoning_effort
-            .as_deref()
-            .and_then(|effort| {
-                if Self::profile_supports_openai_reasoning_effort(profile_id) {
-                    Self::normalize_openai_reasoning_effort(effort)
-                } else {
-                    Self::normalize_reasoning_effort(effort)
-                }
-            })
+        let effort = Self::configured_compat_effort();
+        if Self::profile_supports_openai_reasoning_effort(profile_id) {
+            Self::normalize_openai_reasoning_effort(effort)
+        } else {
+            Self::normalize_reasoning_effort(effort)
+        }
     }
 
     fn profile_rejects_image_input(profile_id: Option<&str>) -> bool {
@@ -1136,7 +1114,7 @@ impl OpenRouterProvider {
     }
 
     fn configured_max_tokens(_profile_id: Option<&str>) -> Option<u32> {
-        if let Ok(raw) = std::env::var("JCODE_OPENROUTER_MAX_TOKENS") {
+        if let Ok(raw) = jcode_env::var("JCODE_OPENROUTER_MAX_TOKENS") {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
                 return None;
@@ -1272,7 +1250,7 @@ impl OpenRouterProvider {
             {
                 return profile.display_name.to_string();
             }
-            if std::env::var("JCODE_RUNTIME_PROVIDER")
+            if jcode_env::var("JCODE_RUNTIME_PROVIDER")
                 .ok()
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("azure-openai"))
             {
@@ -1449,6 +1427,7 @@ impl OpenRouterProvider {
         let provider = Self {
             client: jcode_provider_core::shared_http_client(),
             model: Arc::new(RwLock::new(model)),
+            catalog_default: CatalogDefault::default(),
             reasoning_effort: Arc::new(RwLock::new(None)),
             api_base,
             auth,
@@ -1567,7 +1546,7 @@ impl OpenRouterProvider {
     /// Parse thinking override from env. Values: "enabled"/"disabled"/"auto".
     /// Returns Some(true)=force enable, Some(false)=force disable, None=auto.
     fn thinking_override() -> Option<bool> {
-        let raw = std::env::var("JCODE_OPENROUTER_THINKING").ok()?;
+        let raw = jcode_env::var("JCODE_OPENROUTER_THINKING").ok()?;
         let value = raw.trim().to_lowercase();
         match value.as_str() {
             "enabled" | "enable" | "on" | "true" | "1" => Some(true),
@@ -1614,7 +1593,7 @@ impl OpenRouterProvider {
             auth_start.elapsed().as_millis(),
             auth_start.duration_since(new_start).as_millis()
         ));
-        let profile_id = std::env::var("JCODE_OPENROUTER_CACHE_NAMESPACE")
+        let profile_id = jcode_env::var("JCODE_OPENROUTER_CACHE_NAMESPACE")
             .ok()
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty())
@@ -1635,7 +1614,7 @@ impl OpenRouterProvider {
             .and_then(openai_compatible_profile_by_id)
             .map(openai_compatible_profile_static_context_limits)
             .unwrap_or_default();
-        let static_models = std::env::var("JCODE_OPENROUTER_STATIC_MODELS")
+        let static_models = jcode_env::var("JCODE_OPENROUTER_STATIC_MODELS")
             .ok()
             .map(|raw| {
                 raw.lines()
@@ -1652,33 +1631,41 @@ impl OpenRouterProvider {
                     .unwrap_or_default()
             });
 
-        if std::env::var_os("JCODE_OPENROUTER_CACHE_NAMESPACE").is_none()
+        if jcode_env::var_os("JCODE_OPENROUTER_CACHE_NAMESPACE").is_none()
             && let Some(profile) = autodetected_profile.as_ref()
         {
             jcode_base::env::set_var("JCODE_OPENROUTER_CACHE_NAMESPACE", &profile.id);
         }
 
-        let model = std::env::var("JCODE_OPENROUTER_MODEL")
+        let explicit_model = jcode_env::var("JCODE_OPENROUTER_MODEL")
             .ok()
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                autodetected_profile
-                    .as_ref()
-                    .and_then(|profile| profile.default_model.clone())
-            })
-            .or_else(|| {
-                // A built-in profile applied through env (e.g. `--provider auto`
-                // enabling a configured DeepSeek key) sets the API base, which
-                // disables autodetection above. Fall back to that profile's own
-                // default model instead of the OpenRouter default, which the
-                // direct endpoint does not serve (#1625).
-                profile_id
-                    .as_deref()
-                    .and_then(openai_compatible_profile_by_id)
-                    .map(resolve_openai_compatible_profile)
-                    .and_then(|profile| profile.default_model)
-            })
+            .filter(|value| !value.is_empty());
+        // Profile activation disables autodetection by setting the API base.
+        // Resolve its own default and endpoint (including key-based overrides)
+        // rather than inheriting a different profile's catalog or model.
+        let profile = autodetected_profile.or_else(|| {
+            profile_id
+                .as_deref()
+                .and_then(openai_compatible_profile_by_id)
+                .map(resolve_openai_compatible_profile)
+        });
+        let auto_select_model = explicit_model.is_none()
+            && jcode_env::var_os("JCODE_NAMED_PROVIDER_PROFILE").is_none()
+            && match profile_id.as_deref() {
+                None | Some("openrouter") => {
+                    supports_provider_features && api_base == DEFAULT_API_BASE
+                }
+                Some(id) => {
+                    jcode_base::provider_catalog::profile_uses_catalog_default(id)
+                        && profile.as_ref().is_some_and(|p| {
+                            p.id == id
+                                && normalize_api_base(&p.api_base).as_deref() == Some(&api_base)
+                        })
+                }
+            };
+        let model = explicit_model
+            .or_else(|| profile.and_then(|p| p.default_model))
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
 
         // Parse provider routing from environment
@@ -1700,6 +1687,7 @@ impl OpenRouterProvider {
         Ok(Self {
             client: jcode_provider_core::shared_http_client(),
             model: Arc::new(RwLock::new(model)),
+            catalog_default: CatalogDefault::new(auto_select_model),
             reasoning_effort: Arc::new(RwLock::new(if builtin_azure {
                 jcode_base::auth::azure::load_reasoning_effort()
                     .as_deref()
@@ -1757,6 +1745,7 @@ impl OpenRouterProvider {
         Self {
             client: jcode_provider_core::shared_http_client(),
             model: Arc::new(RwLock::new(model.to_string())),
+            catalog_default: CatalogDefault::default(),
             reasoning_effort: Arc::new(RwLock::new(None)),
             api_base: jcode_base::auth::grok_build::chat_proxy_base_url(),
             auth: Arc::new(|| {
@@ -1789,6 +1778,17 @@ impl OpenRouterProvider {
         }
     }
 
+    /// Grok's ordinary constructor accepts an explicit model. Only the fresh
+    /// subscription path opts into automatic selection, including warm starts.
+    pub fn new_automatic_grok_build_subscription(fallback: &str) -> Self {
+        let mut provider = Self::new_grok_build_subscription(fallback);
+        provider.catalog_default = CatalogDefault::new(true);
+        if let Some(cache) = provider.load_usable_model_disk_cache_entry() {
+            provider.promote_placeholder_default_model(&cache.models);
+        }
+        provider
+    }
+
     pub fn new_openrouter_api_key_runtime() -> Result<Self> {
         let auth: AuthResolver = Arc::new(|| {
             let api_key = load_api_key_from_env_or_config(DEFAULT_API_KEY_NAME, DEFAULT_ENV_FILE)
@@ -1811,7 +1811,13 @@ impl OpenRouterProvider {
 
         Ok(Self {
             client: jcode_provider_core::shared_http_client(),
-            model: Arc::new(RwLock::new(DEFAULT_MODEL.to_string())),
+            model: Arc::new(RwLock::new(
+                jcode_base::provider_catalog::newest_released_model_for_openai_compatible_profile(
+                    "openrouter",
+                )
+                .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            )),
+            catalog_default: CatalogDefault::new(true),
             reasoning_effort: Arc::new(RwLock::new(None)),
             api_base: DEFAULT_API_BASE.to_string(),
             auth,
@@ -2019,6 +2025,7 @@ impl OpenRouterProvider {
             let provider = OpenRouterProvider {
                 client,
                 model: Arc::new(RwLock::new(model_name.clone())),
+                catalog_default: CatalogDefault::default(),
                 reasoning_effort: Arc::new(RwLock::new(None)),
                 api_base,
                 auth,
@@ -2544,27 +2551,23 @@ impl OpenRouterProvider {
         jcode_base::provider_catalog::load_runtime_api_key(&key_name, &env_file)
     }
 
-    /// Replace the stale built-in placeholder (`DEFAULT_MODEL`) with the newest
-    /// flagship the live OpenRouter catalog serves, using the same ranking as
-    /// post-login selection. Only real OpenRouter is affected: custom
-    /// OpenAI-compatible endpoints and profiles keep their own defaults, and a
-    /// model the user, env or session already chose is never touched.
+    /// Rank automatic defaults like post-login selection. A live refresh can
+    /// supersede a cached catalog, but never a pin or a conversation in use.
     pub(crate) fn promote_placeholder_default_model(&self, catalog: &[ModelInfo]) {
-        if !self.supports_provider_features
-            || self.profile_id.is_some()
-            || std::env::var_os("JCODE_OPENROUTER_MODEL").is_some()
-        {
+        if !self.catalog_default.pending() {
             return;
         }
-        let ids: Vec<&str> = catalog.iter().map(|model| model.id.as_str()).collect();
-        let Some(best) = select_promoted_default(&self.model_snapshot(), &ids) else {
+        let previous = self.model_snapshot();
+        let profile = self.profile_id.as_deref().unwrap_or("openrouter");
+        let Some(best) = select_promoted_default(profile, &previous, catalog) else {
             return;
         };
         if let Ok(mut current) = self.model.try_write()
-            && current.as_str() == DEFAULT_MODEL
+            && self.catalog_default.pending()
+            && *current == previous
         {
             jcode_base::logging::info(&format!(
-                "OpenRouter default model {DEFAULT_MODEL} -> {best} (newest flagship in live catalog)"
+                "{profile} default model {previous} -> {best} (newest eligible model in catalog)"
             ));
             *current = best;
         }

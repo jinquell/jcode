@@ -8,24 +8,6 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::ffi::OsString;
 
-#[test]
-fn base_tools_do_not_expose_invalid_reporting_tool() {
-    let skills = Arc::new(RwLock::new(crate::skill::SkillRegistry::default()));
-    let tools = Registry::base_tools(&skills);
-    assert!(!tools.contains_key("invalid"));
-    assert!(tools.contains_key("bash"));
-}
-
-#[test]
-fn base_tools_exclude_replace_and_keep_other_editing_tools() {
-    let skills = Arc::new(RwLock::new(crate::skill::SkillRegistry::default()));
-    let tools = Registry::base_tools(&skills);
-    assert!(!tools.contains_key("replace"));
-    for name in ["edit", "write", "apply_patch"] {
-        assert!(tools.contains_key(name), "missing editing tool: {name}");
-    }
-}
-
 struct TestHomeGuard {
     previous: Option<OsString>,
 }
@@ -100,139 +82,11 @@ async fn register_empty_mcp_tools(registry: &Registry, working_dir: &std::path::
 }
 
 #[tokio::test]
-async fn mcp_list_remains_available_while_background_connect_is_handshaking() {
-    let _env_lock = crate::storage::lock_test_env();
-    let home = tempfile::tempdir().expect("create isolated JCODE_HOME");
-    let _home_guard = TestHomeGuard::new(home.path());
-    let working_dir = tempfile::tempdir().expect("create isolated MCP working directory");
-
-    std::fs::write(
-        home.path().join("mcp.json"),
-        r#"{
-            "mcpServers": {
-                "slow": {
-                    "command": "/bin/sh",
-                    "args": ["-c", "sleep 2"],
-                    "timeout_secs": 86400
-                }
-            }
-        }"#,
-    )
-    .expect("write slow MCP config");
-
-    let registry = Registry::empty();
-    registry
-        .register_mcp_tools_for_dir(None, None, None, Some(working_dir.path().to_path_buf()))
-        .await;
-
-    // Let the background connection task acquire its read guard and enter the
-    // slow initialize handshake before asking the management tool to list.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let output = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        registry.execute(
-            "mcp",
-            serde_json::json!({"action": "list"}),
-            mcp_test_context(working_dir.path()),
-        ),
-    )
-    .await
-    .expect("mcp list must not wait for a slow background handshake")
-    .expect("mcp list should succeed");
-
-    assert!(
-        output.output.contains("slow"),
-        "unexpected output: {}",
-        output.output
-    );
-}
-
-#[tokio::test]
-async fn real_mcp_registration_does_not_retain_registry_tool_map() {
-    let _env_lock = crate::storage::lock_test_env();
-    let home = tempfile::tempdir().expect("create isolated JCODE_HOME");
-    let _home_guard = TestHomeGuard::new(home.path());
-    let working_dir = tempfile::tempdir().expect("create isolated MCP working directory");
-    let registry = Registry::empty();
-    let tools = Arc::downgrade(&registry.tools);
-
-    register_empty_mcp_tools(&registry, working_dir.path()).await;
-    assert!(registry.tool_names().await.iter().any(|name| name == "mcp"));
-
-    drop(registry);
-
-    assert!(
-        tools.upgrade().is_none(),
-        "McpManagementTool must not strongly retain the registry tool map that owns it"
-    );
-}
-
-#[tokio::test]
-async fn mcp_management_upgrades_registry_through_surviving_clone() {
-    let _env_lock = crate::storage::lock_test_env();
-    let home = tempfile::tempdir().expect("create isolated JCODE_HOME");
-    let _home_guard = TestHomeGuard::new(home.path());
-    let working_dir = tempfile::tempdir().expect("create isolated MCP working directory");
-    let registry = Registry::empty();
-    let tools = Arc::downgrade(&registry.tools);
-
-    register_empty_mcp_tools(&registry, working_dir.path()).await;
-    let surviving_clone = registry.clone();
-    drop(registry);
-
-    let stale_tool = surviving_clone
-        .tools
-        .read()
-        .await
-        .get("mcp")
-        .cloned()
-        .expect("MCP management tool should be registered");
-    surviving_clone
-        .register("mcp__lifetime__sentinel".to_string(), stale_tool)
-        .await;
-
-    let output = surviving_clone
-        .execute(
-            "mcp",
-            serde_json::json!({"action": "reload"}),
-            mcp_test_context(working_dir.path()),
-        )
-        .await
-        .expect("MCP management should upgrade through the surviving registry clone");
-    assert!(output.output.contains("No servers found in config"));
-    assert!(
-        !surviving_clone
-            .tool_names()
-            .await
-            .iter()
-            .any(|name| name == "mcp__lifetime__sentinel"),
-        "reload should mutate the surviving registry through the weak handle"
-    );
-    assert!(
-        surviving_clone
-            .tool_names()
-            .await
-            .iter()
-            .any(|name| name == "mcp"),
-        "reload should preserve the MCP management tool"
-    );
-    assert!(tools.upgrade().is_some());
-
-    drop(surviving_clone);
-    assert!(tools.upgrade().is_none());
-}
-
-#[tokio::test]
-async fn maintainer_feedback_tool_is_registered() {
-    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
-    let registry = Registry::new(provider).await;
-    assert!(
-        registry
-            .tool_names()
-            .await
-            .iter()
-            .any(|name| name == "maintainer_feedback")
-    );
+async fn antigravity_is_not_a_model_callable_tool() {
+    let skills = Arc::new(RwLock::new(SkillRegistry::default()));
+    let tools = Registry::base_tools(&skills);
+    assert!(!tools.contains_key("antigravity"));
+    assert!(!load_tools::is_rarely_used("antigravity"));
 }
 
 #[tokio::test]
@@ -307,22 +161,6 @@ fn test_resolve_skill_aliases_to_skill_manage() {
     assert_eq!(Registry::resolve_tool_name("skill"), "skill_manage");
     assert_eq!(Registry::resolve_tool_name("Skill"), "skill_manage");
     assert_eq!(Registry::resolve_tool_name("skill_manage"), "skill_manage");
-}
-
-#[tokio::test]
-async fn test_discover_tools_not_registered_when_sponsors_disabled() {
-    // sponsors.enabled is the legacy config key; when false, integration discovery must not exist.
-    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
-    let registry = Registry::new(provider).await;
-    let names = registry.tool_names().await;
-    if crate::config::config().sponsors.enabled {
-        assert!(names.iter().any(|n| n == "integration_tools"));
-    } else {
-        assert!(
-            !names.iter().any(|n| n == "integration_tools"),
-            "integration_tools must not be registered when sponsors are disabled"
-        );
-    }
 }
 
 #[tokio::test]
@@ -451,7 +289,6 @@ fn test_resolve_tool_name_oauth_aliases() {
     assert_eq!(Registry::resolve_tool_name("edit_file"), "edit");
     assert_eq!(Registry::resolve_tool_name("task_runner"), "subagent");
     assert_eq!(Registry::resolve_tool_name("task"), "subagent");
-    assert_eq!(Registry::resolve_tool_name("launch"), "open");
     assert_eq!(Registry::resolve_tool_name("grep"), "agentgrep");
     assert_eq!(Registry::resolve_tool_name("file_grep"), "agentgrep");
     assert_eq!(Registry::resolve_tool_name("todo_read"), "todo");
@@ -463,6 +300,55 @@ fn test_resolve_tool_name_oauth_aliases() {
     assert_eq!(Registry::resolve_tool_name("functions.shell_exec"), "bash");
     assert_eq!(Registry::resolve_tool_name("batch"), "batch");
     assert_eq!(Registry::resolve_tool_name("memory"), "memory");
+}
+
+#[tokio::test]
+async fn model_facing_definitions_advertise_canonical_names_only() {
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
+    let registry = Registry::new(provider).await;
+    let definitions = registry.definitions(None).await;
+    assert!(!definitions.is_empty());
+    for definition in &definitions {
+        assert_eq!(
+            Registry::resolve_tool_name(&definition.name),
+            definition.name,
+            "advertised tool-name alias {}",
+            definition.name
+        );
+        let props = &definition.input_schema["properties"];
+        let hidden_fields: &[&str] = match definition.name.as_str() {
+            "swarm" => &["target_session", "initial_message"],
+            "edit" => &["old_string", "new_string", "replace_all"],
+            "bg" => &["lines"],
+            "agentgrep" => &["pattern", "file_path", "include"],
+            "codemode" => &["script", "source", "js"],
+            "load_tools" => &["tools", "name"],
+            _ => &[],
+        };
+        for field in hidden_fields {
+            assert!(
+                props.get(*field).is_none(),
+                "{} exposes alias {field}",
+                definition.name
+            );
+        }
+        let forbidden_enum_values: &[(&str, &str)] = match definition.name.as_str() {
+            "bg" => &[("action", "watch"), ("action", "subscribe")],
+            "gmail" => &[("action", "list")],
+            "mcp" => &[("transport", "streamable-http")],
+            "desktop_selfdev" => &[("action", "build-reload")],
+            _ => &[],
+        };
+        for (field, alias) in forbidden_enum_values {
+            if let Some(values) = props[*field]["enum"].as_array() {
+                assert!(
+                    !values.contains(&serde_json::json!(alias)),
+                    "{} exposes {field} alias {alias}",
+                    definition.name
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -705,8 +591,6 @@ async fn print_tool_definition_token_report() {
 #[tokio::test]
 async fn tool_descriptions_stay_under_token_cap() {
     const DESCRIPTION_TOKEN_CAP: usize = 20;
-    // integration_tools keeps a deliberate second sentence explaining that catalog
-    // entries integrate directly with the agent.
     // swarm appends the user-tunable swarm-prompt.md by design.
     // batch carries a deliberate parallel-call example (2f4abae33, pinned by
     // batch_tests::description_includes_parallel_tool_call_example).
@@ -717,15 +601,7 @@ async fn tool_descriptions_stay_under_token_cap() {
     // applet carries the whole view-node vocabulary inline, since the model has
     // no other way to learn which node types and props the host renders.
     // codemode documents its sandbox API.
-    const EXEMPT: &[&str] = &[
-        "integration_tools",
-        "swarm",
-        "batch",
-        "browser",
-        "todo",
-        "applet",
-        "codemode",
-    ];
+    const EXEMPT: &[&str] = &["swarm", "batch", "browser", "todo", "applet", "codemode"];
 
     let provider: Arc<dyn Provider> = Arc::new(MockProvider);
     let registry = Registry::new(provider).await;
@@ -958,6 +834,7 @@ fn test_schema_validator_rejects_any_of_branches_without_type() {
 async fn test_context_guard_small_output_passes_through() {
     let compaction = Arc::new(RwLock::new(CompactionManager::new().with_budget(200_000)));
     let registry = Registry {
+        turn_scope: None,
         mcp_policy: Arc::default(),
         tools: Arc::new(RwLock::new(HashMap::new())),
         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -973,6 +850,7 @@ async fn test_context_guard_small_output_passes_through() {
 async fn test_context_guard_withholds_huge_single_output_by_default() {
     let compaction = Arc::new(RwLock::new(CompactionManager::new().with_budget(1000)));
     let registry = Registry {
+        turn_scope: None,
         mcp_policy: Arc::default(),
         tools: Arc::new(RwLock::new(HashMap::new())),
         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1011,6 +889,7 @@ async fn test_context_guard_withholds_huge_single_output_by_default() {
 async fn test_context_guard_returns_truncated_output_when_caller_accepts() {
     let compaction = Arc::new(RwLock::new(CompactionManager::new().with_budget(1000)));
     let registry = Registry {
+        turn_scope: None,
         mcp_policy: Arc::default(),
         tools: Arc::new(RwLock::new(HashMap::new())),
         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1047,6 +926,7 @@ async fn test_context_guard_reports_the_real_cost_and_affordable_size() {
         mgr.update_observed_input_tokens(40_000);
     }
     let registry = Registry {
+        turn_scope: None,
         mcp_policy: Arc::default(),
         tools: Arc::new(RwLock::new(HashMap::new())),
         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1093,6 +973,7 @@ async fn test_context_guard_truncates_when_context_nearly_full() {
         mgr.update_observed_input_tokens(9500); // 95% full
     }
     let registry = Registry {
+        turn_scope: None,
         mcp_policy: Arc::default(),
         tools: Arc::new(RwLock::new(HashMap::new())),
         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1119,6 +1000,7 @@ async fn test_context_guard_still_refuses_when_context_is_exhausted() {
         mgr.update_observed_input_tokens(9_990);
     }
     let registry = Registry {
+        turn_scope: None,
         mcp_policy: Arc::default(),
         tools: Arc::new(RwLock::new(HashMap::new())),
         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1145,6 +1027,7 @@ async fn test_context_guard_still_refuses_when_context_is_exhausted() {
 async fn test_context_guard_zero_budget_passes_through() {
     let compaction = Arc::new(RwLock::new(CompactionManager::new().with_budget(0)));
     let registry = Registry {
+        turn_scope: None,
         mcp_policy: Arc::default(),
         tools: Arc::new(RwLock::new(HashMap::new())),
         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1364,6 +1247,7 @@ async fn test_context_guard_never_spends_more_than_it_reports() {
                         mgr.update_observed_input_tokens(used as u64);
                     }
                     let registry = Registry {
+                        turn_scope: None,
                         mcp_policy: Arc::default(),
                         tools: Arc::new(RwLock::new(HashMap::new())),
                         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1413,6 +1297,7 @@ async fn test_context_guard_refusal_reads_clearly_for_todays_regression() {
         mgr.update_observed_input_tokens(18_000);
     }
     let registry = Registry {
+        turn_scope: None,
         mcp_policy: Arc::default(),
         tools: Arc::new(RwLock::new(HashMap::new())),
         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1643,9 +1528,11 @@ async fn test_batch_guards_both_its_subcalls_and_its_own_aggregate() {
         graceful_shutdown_signal: None,
         execution_mode: ToolExecutionMode::Direct,
     };
+    // Intent is not part of repeat-call identity. Distinct queries prevent
+    // either sibling from consuming the other's refusal as a repeat opt-in.
     let calls = serde_json::json!([
-        { "tool": "big_output", "intent": "one" },
-        { "tool": "big_output", "intent": "two" },
+        { "tool": "big_output", "intent": "one", "query": "a" },
+        { "tool": "big_output", "intent": "two", "query": "b" },
     ]);
 
     // Without an opt-in anywhere, nothing large escapes: no payload reaches the
@@ -1697,10 +1584,29 @@ async fn test_batch_guards_both_its_subcalls_and_its_own_aggregate() {
         "aggregate should contain per-subcall sections, got: {}",
         &accepted[..accepted.len().min(300)]
     );
-    assert!(
-        accepted.matches("OUTPUT WITHHELD").count() >= 1,
+    assert_eq!(
+        accepted.matches("OUTPUT WITHHELD").count(),
+        2,
         "each sub-call is guarded on its own; neither opted in"
     );
+
+    // Conversely, accepting both subcalls must not opt in to their combined
+    // cost. This exercises the aggregate limit even when both finish in order.
+    let mut subcalls = calls;
+    for call in subcalls.as_array_mut().unwrap() {
+        call["accept_large_output"] = true.into();
+    }
+    let aggregate = registry
+        .execute(
+            "batch",
+            serde_json::json!({ "intent": "test", "tool_calls": subcalls }),
+            ctx("aggregate"),
+        )
+        .await
+        .expect("batch should succeed")
+        .output;
+    assert!(aggregate.starts_with(OUTPUT_WITHHELD_MARKER));
+    assert!(!aggregate.contains(&"x".repeat(100)));
 }
 
 #[tokio::test]
@@ -1716,6 +1622,7 @@ async fn test_guard_withholds_large_output_on_a_million_token_window() {
         mgr.update_observed_input_tokens(21_000);
     }
     let registry = Registry {
+        turn_scope: None,
         mcp_policy: Arc::default(),
         tools: Arc::new(RwLock::new(HashMap::new())),
         skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1748,6 +1655,7 @@ async fn test_single_output_ceiling_is_absolute_not_only_proportional() {
     for budget in [200_000usize, 1_000_000, 2_000_000, 10_000_000] {
         let compaction = Arc::new(RwLock::new(CompactionManager::new().with_budget(budget)));
         let registry = Registry {
+            turn_scope: None,
             mcp_policy: Arc::default(),
             tools: Arc::new(RwLock::new(HashMap::new())),
             skills: Arc::new(RwLock::new(crate::skill::SkillRegistry::default())),
@@ -1899,7 +1807,10 @@ async fn only_the_known_open_world_tools_are_ineligible_for_openai_strict_mode()
     /// before the #711/#713 eligibility changes, so this is pre-existing.
     // applet and swarm used to be ineligible only because of a root combiner;
     // root combiners are now flattened (OpenAI rejects them outright).
-    const KNOWN_OPEN_WORLD_TOOLS: &[&str] = &["batch", "browser"];
+    // todo's update items are open on purpose: repeating every item field a
+    // third time cost ~230 tokens per request. apply_todo_patch rejects
+    // unknown fields instead.
+    const KNOWN_OPEN_WORLD_TOOLS: &[&str] = &["batch", "browser", "todo"];
 
     let provider: Arc<dyn Provider> = Arc::new(MockProvider);
     let registry = Registry::new(provider).await;
@@ -1930,32 +1841,12 @@ async fn only_the_known_open_world_tools_are_ineligible_for_openai_strict_mode()
 #[path = "tests/mcp_collision.rs"]
 mod mcp_collision;
 
+#[cfg(unix)]
+#[path = "tests/mcp_startup.rs"]
+mod mcp_startup;
+
 #[path = "tests/sdk.rs"]
 mod sdk_tests;
-
-#[test]
-fn touched_paths_include_patch_headers_and_path_keys() {
-    let ctx = mcp_test_context(std::path::Path::new("/work"));
-    let input = serde_json::json!({
-        "file_path": "notes.md",
-        "patch_text": "*** Begin Patch\n*** Update File: docs/a.md\n@@\n-x\n+y\n*** Add File: /abs/b.txt\n+hi\n*** Update File: notes.md\n*** End Patch",
-    });
-    let paths: Vec<String> = Registry::touched_paths(&input, &ctx)
-        .into_iter()
-        .map(|(key, path)| format!("{key}:{}", path.display()))
-        .collect();
-    assert_eq!(
-        paths,
-        vec![
-            "file_path:/work/notes.md",
-            "patch:/work/docs/a.md",
-            "patch:/abs/b.txt",
-        ]
-    );
-
-    let diff = "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/new.md\n";
-    assert_eq!(Registry::patch_paths(diff), vec!["src/x.rs", "new.md"]);
-}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -1972,8 +1863,9 @@ async fn post_tool_feedback_hook_appends_stdout_to_tool_result() {
     )
     .expect("write script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let previous = std::env::var_os("JCODE_HOOK_POST_TOOL_FEEDBACK");
-    crate::env::set_var("JCODE_HOOK_POST_TOOL_FEEDBACK", &script);
+    let hook = jcode_env::EnvVarGuard::set("JCODE_HOOK_POST_TOOL_FEEDBACK", &script);
+    // jcode-base is a dependency here and caches config across test cases.
+    crate::config::invalidate_config_cache();
 
     let registry = Registry::new(Arc::new(MockProvider) as Arc<dyn Provider>).await;
     let mut ctx = mcp_test_context(dir.path());
@@ -1982,10 +1874,8 @@ async fn post_tool_feedback_hook_appends_stdout_to_tool_result() {
         .execute("read", serde_json::json!({"file_path": "prose.md"}), ctx)
         .await;
 
-    match previous {
-        Some(value) => crate::env::set_var("JCODE_HOOK_POST_TOOL_FEEDBACK", value),
-        None => crate::env::remove_var("JCODE_HOOK_POST_TOOL_FEEDBACK"),
-    }
+    drop(hook);
+    crate::config::invalidate_config_cache();
     let output = result.expect("read should succeed").output;
     assert!(output.contains("hello"), "{output}");
     assert!(output.contains("[post_tool_feedback]"), "{output}");
@@ -2020,3 +1910,12 @@ async fn dump_tool_definitions() {
         .collect();
     println!("TOOL_DEFS_JSON\n{}", serde_json::to_string(&defs).unwrap());
 }
+
+#[path = "tests_additional_tests.rs"]
+mod additional_base_tools_do_not_expose_invalid_reporting_tool;
+
+#[path = "touched_path_tests.rs"]
+mod touched_path_tests;
+
+#[path = "creation_policy_tests.rs"]
+mod creation_policy_tests;
